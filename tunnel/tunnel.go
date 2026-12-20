@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 
+	"github.com/p1neappleXpress/OpenFlux/dnsdot"
 	"github.com/p1neappleXpress/OpenFlux/network"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/tunnel/l3"
@@ -423,7 +424,11 @@ func (t *TCPTunnel) DialTCP(address string) (net.Conn, error) {
 }
 
 // resolveIPv4 resolves host to an IPv4 address using the local system
-// resolver (for a literal IP this is just a parse, no lookup).
+// resolver (for a literal IP this is just a parse, no lookup). A system
+// resolver that fails is retried over DNS-over-TLS when the platform has
+// installed upstreams (Android CLI: see dns_dot_android.go); the phone's
+// resolver answers names on the Russian registry with NXDOMAIN while the same
+// hosts open over the tunnel once resolved.
 func (t *TCPTunnel) resolveIPv4(host string) (net.IP, error) {
 	if literal := net.ParseIP(host); literal != nil {
 		if ip4 := literal.To4(); ip4 != nil {
@@ -432,15 +437,27 @@ func (t *TCPTunnel) resolveIPv4(host string) (net.IP, error) {
 		return nil, fmt.Errorf("IPv6 not supported")
 	}
 
-	tcpAddr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, "0"))
-	if err != nil {
-		return nil, fmt.Errorf("resolve: %w", err)
-	}
-	ip4 := tcpAddr.IP.To4()
-	if ip4 == nil {
+	systemErr := error(nil)
+	if tcpAddr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, "0")); err == nil {
+		if ip4 := tcpAddr.IP.To4(); ip4 != nil {
+			return ip4, nil
+		}
 		return nil, fmt.Errorf("IPv6 not supported")
+	} else {
+		systemErr = err
 	}
-	return ip4, nil
+
+	if !dnsdot.Enabled() {
+		return nil, fmt.Errorf("resolve: %w", systemErr)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ip, err := dnsdot.LookupIPv4(ctx, host)
+	cancel()
+	if err == nil {
+		return ip, nil
+	}
+	utils.Debugf("[TUNNEL] DoT %s: %v (обычный резолвер: %v)", host, err, systemErr)
+	return nil, fmt.Errorf("resolve: %w", err)
 }
 
 func (t *TCPTunnel) DialUDP(address string) (net.Conn, error) {
